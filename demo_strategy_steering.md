@@ -402,6 +402,11 @@ Ordered so the **hardware-independent** core was proven before the 🔲 rig work
   directions are provisional); decide whether the `s`-depth proxy suffices or you need stereo
   triangulation (§A.2 v2 / ZED intrinsics). Close the loop: human demo → rollout follows it in *world*
   directions.
+  > **Intentionally deferred until the camera is in its final mounted position.** `R_cal` encodes the
+  > camera's orientation relative to the robot frame, so it must be re-fit whenever the camera moves —
+  > calibrating against a temporary placement is throwaway work. A first set of calibration gestures
+  > (push-away / left / up / wrist-roll, right hand) was recorded as a trial run, but the real
+  > calibration waits for the final rig.
 - **🔲 Phase 4 — quality:** phase gating on robot events (§F v2), optional calibrated coarse pose
   matching (§F v3), multi-demo banks, confidence-fallback tuning, gap interpolation (§A.3).
 
