@@ -61,6 +61,40 @@ Terminal window 2:
 uv run scripts/serve_policy.py --env LIBERO
 ```
 
+## Flow Control: interactive keyboard steering (Flow Reversal Steering)
+
+`--args.steering` turns the rollout into a human-in-the-loop session. A live window shows the
+agent view, and holding a key feeds a coarse directional hint into **Flow Reversal Steering (FRS)**:
+the server inverts the policy's flow to find the noise that would denoise toward your hint, then
+denoises from there. The result is biased toward your direction but kept in-distribution by the
+policy. With no key held, it runs the autonomous base policy.
+
+| Key | Direction | Key | Direction |
+|-----|-----------|-----|-----------|
+| `W` / `S` | forward / back (x) | `Q` / `E` | up / down (z) |
+| `A` / `D` | left / right (y) | `G` | gripper |
+
+Run the server as above (it needs no changes — steering rides along in the observation), then on the
+client:
+
+```bash
+# pynput is needed for focus-independent key capture (already added to requirements.in).
+python examples/libero/main.py --args.steering \
+    --args.steering-magnitude 0.15 \
+    --args.replan-steps 4 \
+    --args.num-trials-per-task 1
+```
+
+Notes:
+- **Magnitude** (`--args.steering-magnitude`, in the model's normalized action space) controls how
+  strong the hint is. Start at `0.1`–`0.2`; FRS at `num_steps=10` does not reconstruct the hint
+  exactly (intentional), so the effect is softer than the raw magnitude. Bump it if steering feels
+  weak; back off if motion looks out-of-distribution.
+- **Responsiveness**: the key is polled once per action chunk, so lower `--args.replan-steps` (4–8)
+  for snappier steering.
+- The convention/indexing of the FRS reverse pass is pinned by
+  `src/openpi/models/frs_steering_test.py` (`uv run pytest src/openpi/models/frs_steering_test.py`).
+
 ## Results
 
 If you want to reproduce the following numbers, you can evaluate the checkpoint at `gs://openpi-assets/checkpoints/pi05_libero/`. This
