@@ -3,6 +3,7 @@ import dataclasses
 import logging
 import math
 import pathlib
+from typing import Optional
 
 import imageio
 from libero.libero import benchmark
@@ -16,6 +17,64 @@ import tyro
 
 LIBERO_DUMMY_ACTION = [0.0] * 6 + [-1.0]
 LIBERO_ENV_RESOLUTION = 256  # resolution used to render training data
+
+# --- Flow Control: keyboard steering state ---
+# Maps a held key to a (model action axis, sign). LIBERO actions are 7-DoF end-effector deltas
+# [dx, dy, dz, droll, dpitch, dyaw, gripper]; we steer only translation (axes 0,1,2) and the gripper
+# (axis 6) and let Flow Reversal Steering fill in wrist orientation. Axis indices line up with the
+# model's first 7 action dims (the rest are zero-padding), so they index the reference chunk directly.
+STEERING_KEYMAP = {
+    "w": (0, -1.0),  # forward  (-dx): away-from-viewer on the 180°-flipped agentview
+    "s": (0, +1.0),  # backward (+dx): toward-viewer
+    "a": (1, +1.0),  # left     (+dy)
+    "d": (1, -1.0),  # right    (-dy)
+    "q": (2, +1.0),  # up       (+dz)
+    "e": (2, -1.0),  # down     (-dz)
+    "g": (6, +1.0),  # gripper
+}
+
+# Set by the pynput listener; read once per action chunk (mid-chunk changes take effect on replan).
+_pressed_key: Optional[str] = None
+
+
+def _start_keyboard_listener():
+    """Start a system-level (focus-independent) keyboard listener for Flow Control steering."""
+    from pynput import keyboard as kb
+
+    def on_press(key):
+        global _pressed_key
+        try:
+            _pressed_key = key.char.lower()
+            logging.info(f"[steering] key captured: {_pressed_key!r}")
+        except AttributeError:
+            pass  # special key (shift, arrows, etc.) -- ignored
+
+    def on_release(key):
+        global _pressed_key
+        _pressed_key = None
+
+    listener = kb.Listener(on_press=on_press, on_release=on_release)
+    listener.start()
+    return listener
+
+
+def _current_steering(magnitude: float):
+    """Translate the currently-held key into a steering spec, or None for autonomous (base) policy."""
+    mapping = STEERING_KEYMAP.get(_pressed_key)
+    if mapping is None:
+        return None
+    axis, sign = mapping
+    return [[axis, sign * magnitude]]
+
+
+def _show_frame(obs) -> None:
+    """Render the current agent-view frame to an on-screen window so the human can steer live."""
+    import cv2
+
+    # Match the 180-degree rotation applied to the policy's input images.
+    frame = np.ascontiguousarray(obs["agentview_image"][::-1, ::-1])
+    cv2.imshow("LIBERO Flow Control", cv2.cvtColor(frame, cv2.COLOR_RGB2BGR))
+    cv2.waitKey(1)
 
 
 @dataclasses.dataclass
@@ -44,6 +103,12 @@ class Args:
 
     seed: int = 7  # Random Seed (for reproducibility)
 
+    #################################################################################################################
+    # Flow Control: interactive keyboard steering (Flow Reversal Steering)
+    #################################################################################################################
+    steering: bool = False  # Enable live keyboard steering + on-screen viewer (requires pynput + opencv-python)
+    steering_magnitude: float = 0.15 #0.8  # Coarse-hint magnitude in the model's normalized action space (~0.1-0.2)
+
 
 def eval_libero(args: Args) -> None:
     # Set random seed
@@ -71,6 +136,15 @@ def eval_libero(args: Args) -> None:
         raise ValueError(f"Unknown task suite: {args.task_suite_name}")
 
     client = _websocket_client_policy.WebsocketClientPolicy(args.host, args.port)
+
+    keyboard_listener = None
+    if args.steering:
+        keyboard_listener = _start_keyboard_listener()
+        logging.info(
+            "Flow Control steering ENABLED. Hold a key during the rollout to steer:\n"
+            "  W/S = forward/back (x)   A/D = left/right (y)   Q/E = up/down (z)   G = gripper\n"
+            "  (no key = autonomous base policy)"
+        )
 
     # Start evaluation
     total_episodes, total_successes = 0, 0
@@ -124,6 +198,10 @@ def eval_libero(args: Args) -> None:
                     # Save preprocessed image for replay video
                     replay_images.append(img)
 
+                    # Show a live window so the human can see what they're steering.
+                    if args.steering:
+                        _show_frame(obs)
+
                     if not action_plan:
                         # Finished executing previous action chunk -- compute new chunk
                         # Prepare observations dict
@@ -139,6 +217,17 @@ def eval_libero(args: Args) -> None:
                             ),
                             "prompt": str(task_description),
                         }
+
+                        # Flow Control: attach the human's current steering hint (if any). The server
+                        # turns this into a reference action chunk and runs Flow Reversal Steering;
+                        # with no key held, it falls back to the autonomous base policy.
+                        if args.steering:
+                            steer = _current_steering(args.steering_magnitude)
+                            if steer is not None:
+                                element["steering"] = steer
+                                logging.info(f"[steering] replan with hint: key={_pressed_key!r} -> {steer}")
+                            else:
+                                logging.info("[steering] replan autonomous (no key held)")
 
                         # Query model to get action
                         action_chunk = client.infer(element)["actions"]
@@ -184,6 +273,12 @@ def eval_libero(args: Args) -> None:
 
     logging.info(f"Total success rate: {float(total_successes) / float(total_episodes)}")
     logging.info(f"Total episodes: {total_episodes}")
+
+    if keyboard_listener is not None:
+        keyboard_listener.stop()
+        import cv2
+
+        cv2.destroyAllWindows()
 
 
 def _get_libero_env(task, resolution, seed):

@@ -66,6 +66,15 @@ class Policy(BasePolicy):
 
     @override
     def infer(self, obs: dict, *, noise: np.ndarray | None = None) -> dict:  # type: ignore[misc]
+        # Flow Reversal Steering: an optional `steering` spec may ride along inside the obs dict (e.g.
+        # sent over the websocket by an interactive client). Pop it out before the input transform --
+        # which only understands observation/action keys -- and turn it into a coarse reference action
+        # chunk in the model's (normalized, padded) action space. See `Pi0.sample_actions(reference=...)`.
+        steering = obs.get("steering") if isinstance(obs, dict) else None
+        if steering is not None:
+            obs = {k: v for k, v in obs.items() if k != "steering"}
+        reference = self._make_reference(steering)
+
         # Make a copy since transformations may modify the inputs in place.
         inputs = jax.tree.map(lambda x: x, obs)
         inputs = self._input_transform(inputs)
@@ -87,6 +96,14 @@ class Policy(BasePolicy):
                 noise = noise[None, ...]  # Make it (1, action_horizon, action_dim)
             sample_kwargs["noise"] = noise
 
+        if reference is not None:
+            if self._is_pytorch_model:
+                raise NotImplementedError("Flow Reversal Steering is only implemented for JAX models.")
+            reference = jnp.asarray(reference)
+            if reference.ndim == 2:  # (action_horizon, action_dim) -> add batch dimension
+                reference = reference[None, ...]
+            sample_kwargs["reference"] = reference
+
         observation = _model.Observation.from_dict(inputs)
         start_time = time.monotonic()
         outputs = {
@@ -104,6 +121,28 @@ class Policy(BasePolicy):
             "infer_ms": model_time * 1000,
         }
         return outputs
+
+    def _make_reference(self, steering: Any | None) -> np.ndarray | None:
+        """Build a coarse reference action chunk for Flow Reversal Steering from a steering spec.
+
+        The spec is a sequence of ``[axis, value]`` pairs where ``axis`` indexes the model's
+        (normalized, padded) action dimension and ``value`` is a constant delta to apply across the
+        whole chunk on that axis -- e.g. ``[[0, 0.15]]`` biases the policy toward +axis-0. Unset axes
+        are left at zero so the policy fills them in via the FRS projection. Values are interpreted in
+        the model's normalized action space (the space ``sample_actions`` operates in), so ~0.1-0.2 is a
+        reasonable coarse-hint magnitude. Returns ``None`` when no steering is requested.
+        """
+        if not steering:
+            return None
+        action_horizon = self._model.action_horizon
+        action_dim = self._model.action_dim
+        reference = np.zeros((action_horizon, action_dim), dtype=np.float32)
+        for axis, value in steering:
+            axis = int(axis)
+            if not 0 <= axis < action_dim:
+                raise ValueError(f"Steering axis {axis} is out of range [0, {action_dim}).")
+            reference[:, axis] = float(value)
+        return reference
 
     @property
     def metadata(self) -> dict[str, Any]:
