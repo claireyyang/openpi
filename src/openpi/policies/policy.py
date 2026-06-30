@@ -125,19 +125,46 @@ class Policy(BasePolicy):
     def _make_reference(self, steering: Any | None) -> np.ndarray | None:
         """Build a coarse reference action chunk for Flow Reversal Steering from a steering spec.
 
-        The spec is a sequence of ``[axis, value]`` pairs where ``axis`` indexes the model's
-        (normalized, padded) action dimension and ``value`` is a constant delta to apply across the
-        whole chunk on that axis -- e.g. ``[[0, 0.15]]`` biases the policy toward +axis-0. Unset axes
-        are left at zero so the policy fills them in via the FRS projection. Values are interpreted in
-        the model's normalized action space (the space ``sample_actions`` operates in), so ~0.1-0.2 is a
-        reasonable coarse-hint magnitude. Returns ``None`` when no steering is requested.
+        Two spec forms are accepted, both interpreted in the model's *normalized* action space (the
+        space ``sample_actions`` operates in), so ~0.1-0.2 is a reasonable coarse-hint magnitude:
+
+        1. **Sparse** -- a sequence of ``[axis, value]`` pairs (e.g. ``[[0, 0.15]]``): apply a constant
+           ``value`` across the whole chunk on ``axis``. This is the keyboard Flow Control form. Unset
+           axes stay zero so the policy fills them in via the FRS projection.
+        2. **Dense** -- a 2D ``(T, D)`` array of per-step action deltas, where ``D`` is the env action
+           width (e.g. 7) or the full ``action_dim``. This is the demonstration form: a time-varying,
+           multi-axis reference. It is placed into the first ``D`` dims (padded with zeros) and the
+           first ``T`` timesteps (``T`` capped at ``action_horizon``; a shorter ``T`` leaves the tail
+           at zero for the policy to fill).
+
+        The two are distinguished by row width: sparse rows are ``(axis, value)`` pairs of width 2,
+        so any 2D array whose last dim is not 2 is treated as a dense chunk. Returns ``None`` when no
+        steering is requested.
         """
-        if not steering:
+        if steering is None:
             return None
         action_horizon = self._model.action_horizon
         action_dim = self._model.action_dim
+
+        arr = np.asarray(steering, dtype=np.float32)
+        if arr.size == 0:
+            return None
+
+        # Dense chunk form: (T, D) with D != 2 (width-2 rows are the sparse [axis, value] form).
+        if arr.ndim == 2 and arr.shape[1] != 2:
+            width = arr.shape[1]
+            if width > action_dim:
+                raise ValueError(f"Steering chunk width {width} exceeds action_dim {action_dim}.")
+            reference = np.zeros((action_horizon, action_dim), dtype=np.float32)
+            t = min(arr.shape[0], action_horizon)
+            reference[:t, :width] = arr[:t]
+            return reference
+
+        # Sparse form: a list of [axis, value] pairs.
+        if arr.ndim != 2 or arr.shape[1] != 2:
+            raise ValueError(f"Steering must be [[axis, value], ...] pairs or a 2D (T, D) chunk; got shape {arr.shape}.")
         reference = np.zeros((action_horizon, action_dim), dtype=np.float32)
-        for axis, value in steering:
+        for axis, value in arr:
             axis = int(axis)
             if not 0 <= axis < action_dim:
                 raise ValueError(f"Steering axis {axis} is out of range [0, {action_dim}).")

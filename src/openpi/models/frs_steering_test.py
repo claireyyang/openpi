@@ -72,3 +72,27 @@ def test_steered_axis_sign_is_preserved():
     # Sign of the steered axis matches the hint, and it is clearly more positive than the base policy.
     assert steered[:, 0].mean() > 0
     assert steered[:, 0].mean() > base_action[:, 0].mean()
+
+
+def test_dense_chunk_biases_each_axis_independently():
+    """A dense, time-varying, multi-axis reference (the demonstration form) biases each set axis in its
+    own direction. This is the Phase-0 behavioral guarantee: feeding a per-step chunk through the same
+    invert+denoise loops steers all populated axes at once, not just a single constant hint.
+    """
+
+    def velocity(x, t):
+        # Per-axis-independent contractive field, so an unset axis of the steered chunk is itself the
+        # neutral f(0) reference -- the clean baseline for "did this axis get pushed?".
+        return 0.3 * np.ones_like(x) - 0.2 * x
+
+    # Opposite signs on two different axes, and a time-varying (ramped) value on a third.
+    a_ref = np.zeros((50, 32), dtype=np.float32)
+    a_ref[:, 0] = +0.15
+    a_ref[:, 1] = -0.15
+    a_ref[:, 2] = np.linspace(0.0, 0.2, 50, dtype=np.float32)
+    steered = forward_denoise(reverse_invert(a_ref, velocity, num_steps=10), velocity, num_steps=10)
+
+    neutral = steered[:, 5].mean()  # an unset axis = f(0), the no-steering baseline
+    assert steered[:, 0].mean() > neutral  # +axis-0 hint pushes positive
+    assert steered[:, 1].mean() < neutral  # -axis-1 hint pushes negative
+    assert steered[:, 2].mean() > neutral  # ramped +axis-2 hint pushes positive

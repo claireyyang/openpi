@@ -109,6 +109,14 @@ class Args:
     steering: bool = False  # Enable live keyboard steering + on-screen viewer (requires pynput + opencv-python)
     steering_magnitude: float = 0.15 #0.8  # Coarse-hint magnitude in the model's normalized action space (~0.1-0.2)
 
+    # Demonstration steering (Flow Control from a recorded coarse human gesture instead of a held key).
+    # See examples/libero/demo_steering.py and demo_strategy_steering.md (§F). Mutually exclusive with
+    # live keyboard `steering`; when both are set, demo steering wins.
+    demo_steering: bool = False  # Drive FRS from a recorded demo .npz (HaMeR/MANO or pre-canonicalized)
+    demo_bank: str = ""  # Path to the demo .npz (e.g. wave_hi_twisty_plate_mano.npz)
+    demo_steering_magnitude: float = 0.15  # Scales the (direction-normalized) demo chunk; see keyboard tuning story
+    demo_window: int = 50  # Demo steps sent as the reference window each replan (server pads to action_horizon)
+
 
 def eval_libero(args: Args) -> None:
     # Set random seed
@@ -137,8 +145,21 @@ def eval_libero(args: Args) -> None:
 
     client = _websocket_client_policy.WebsocketClientPolicy(args.host, args.port)
 
+    demo_actions = None
+    if args.demo_steering:
+        import demo_steering as _demo_steering
+
+        if not args.demo_bank:
+            raise ValueError("--demo-steering requires --demo-bank <path to demo .npz>")
+        demo_actions = _demo_steering.load_demo(args.demo_bank)
+        logging.info(
+            f"Demo steering ENABLED from {args.demo_bank}: {demo_actions.shape[0]} coarse steps, "
+            f"window={args.demo_window}, magnitude={args.demo_steering_magnitude}. "
+            "(Directions are PROVISIONAL until R_cal is calibrated -- see demo_strategy_steering.md §C.)"
+        )
+
     keyboard_listener = None
-    if args.steering:
+    if args.steering and not args.demo_steering:
         keyboard_listener = _start_keyboard_listener()
         logging.info(
             "Flow Control steering ENABLED. Hold a key during the rollout to steer:\n"
@@ -199,7 +220,7 @@ def eval_libero(args: Args) -> None:
                     replay_images.append(img)
 
                     # Show a live window so the human can see what they're steering.
-                    if args.steering:
+                    if args.steering or args.demo_steering:
                         _show_frame(obs)
 
                     if not action_plan:
@@ -218,10 +239,22 @@ def eval_libero(args: Args) -> None:
                             "prompt": str(task_description),
                         }
 
-                        # Flow Control: attach the human's current steering hint (if any). The server
-                        # turns this into a reference action chunk and runs Flow Reversal Steering;
-                        # with no key held, it falls back to the autonomous base policy.
-                        if args.steering:
+                        # Flow Control: attach a steering hint (if any). The server turns it into a
+                        # reference action chunk and runs Flow Reversal Steering; with no hint it falls
+                        # back to the autonomous base policy.
+                        if args.demo_steering:
+                            # Demonstration steering: window into the recorded gesture, paced by rollout
+                            # progress (demo_strategy_steering.md §F v1). Dense (window, 7) chunk.
+                            steps_done = max(t - args.num_steps_wait, 0)
+                            chunk = _demo_steering.reference_window(
+                                demo_actions, steps_done, max_steps, args.demo_window
+                            )
+                            element["steering"] = (chunk * args.demo_steering_magnitude).astype(np.float32)
+                            logging.info(
+                                f"[demo-steering] replan at step {steps_done}/{max_steps} "
+                                f"(p={min(steps_done / max(max_steps, 1), 1.0):.2f})"
+                            )
+                        elif args.steering:
                             steer = _current_steering(args.steering_magnitude)
                             if steer is not None:
                                 element["steering"] = steer
